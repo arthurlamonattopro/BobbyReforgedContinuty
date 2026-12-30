@@ -12,14 +12,14 @@ Optionally, it can also use an existing single player world to load in chunks wh
 To make use of this feature, simply rename the world folder (not the name of the world! the name of its folder!) to "bobby-fallback".
 
 Bobby automatically reloads its config file when it is changed.
-For an in-game config screen, install [ModMenu] and [ClothConfig].
+For an in-game config screen, install [ClothConfig] (NeoForge).
 
-[ModMenu]: https://github.com/Prospector/ModMenu
 [ClothConfig]: https://github.com/shedaniel/cloth-config
 
 ## Setup
 
-For setup instructions please see the [fabric wiki page](https://fabricmc.net/wiki/tutorial:setup) that relates to the IDE that you are using.
+This is the NeoForge port of Bobby for Minecraft 26.4.1 (Java 25), built with ModDevGradle.
+Use `./gradlew runClient` for a development client and `./gradlew build` to produce the mod jar.
 
 ## License
 

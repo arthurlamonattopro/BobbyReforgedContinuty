@@ -1,74 +1,79 @@
 package de.johni0702.minecraft.bobby;
 
-import com.electronwill.nightconfig.core.ConfigSpec;
-import com.electronwill.nightconfig.core.file.CommentedFileConfig;
-import com.electronwill.nightconfig.core.io.WritingMode;
-import net.minecraftforge.common.ForgeConfigSpec;
-import net.minecraftforge.common.ForgeConfigSpec.ConfigValue;
-import net.minecraftforge.fml.loading.FMLPaths;
+import org.spongepowered.configurate.objectmapping.ConfigSerializable;
+import org.spongepowered.configurate.objectmapping.meta.Comment;
 
-import java.nio.file.Path;
-
+@ConfigSerializable
 public class BobbyConfig {
-    public static ForgeConfigSpec ConfigSpec;
-    private static ConfigValue<Boolean> enabled;
-    private static ConfigValue<Boolean> noBlockEntities;
-    private static ConfigValue<Boolean> taintFakeChunks;
-    private static ConfigValue<Integer> unloadDelaySecs;
-    private static ConfigValue<Integer> deleteUnusedRegionsAfterDays;
-    private static ConfigValue<Integer> maxRenderDistance;
-    private static ConfigValue<Integer> viewDistanceOverwrite;
+    public static final BobbyConfig DEFAULT = new BobbyConfig();
 
-    static
-    {
-        var builder = new ConfigBuilder("Bobby Reforged Settings");
+    private boolean enabled = true;
+    @Comment("Enables support for servers with multiple identically-named worlds.\n\nWhen enabled, a new local cache is started on each world change. If there are enough chunks with similar content in two caches, they will automatically be merged.\nThis does mean that you may need to walk around a little before Bobby loads in cached chunks if there is little identifying information in your world (e.g. flat worlds).\n\nYou may need to delete your existing cache if it is comprised of multiple worlds to prevent Bobby from merging into it.\nRequires a `/bobby upgrade` after enabling with existing cache.")
+    private boolean dynamicMultiWorld = false;
+    @Comment("Do not load block entities (e.g. chests) in fake chunks.\nThese need updating every tick which can add up.\n\nEnabled by default because the render distance for block entities is usually smaller than the server-view distance anyway.")
+    private boolean noBlockEntities = true;
+    @Comment("Reduces the light levels in fake chunks so you can tell the difference from real ones.")
+    private boolean taintFakeChunks = false;
+    @Comment("Delays the unloading of chunks which are outside your view distance.\nSaves you from having to reload all chunks when leaving the area for a short moment (e.g. cut scenes).\nDoes not work across dimensions.")
+    private int unloadDelaySecs = 60;
+    @Comment("Delete regions from the cache when they have not been loaded for X days.\n\nThe cache for a given world is cleaned up whenever you disconnect from the server.\nEntire worlds are cleaned up when the game starts and you have not visited them for X days.\n\nSet to -1 to disabled.\nSet to 0 to clean up everything after every disconnect.")
+    private int deleteUnusedRegionsAfterDays = -1;
+    @Comment("Changes the maximum value configurable for Render Distance.\n\nRequires Sodium.")
+    private int maxRenderDistance = 32;
+    @Comment("Overwrites the view-distance of the integrated server.\nThis allows Bobby to be useful in Singleplayer.\n\nDisabled when at 0.\nBobby is active in singleplayer only if this is enabled.\nRequires re-log to en-/disable.")
+    private int viewDistanceOverwrite = 0;
 
-        builder.Block("General Settings", b -> {
+    public BobbyConfig() {}
 
-            enabled = b.define("Enable Bobby", true);
-            noBlockEntities = b.define("Do not load block entities in fake chunks", true);
-            taintFakeChunks = b.define("Reduce the light levels in fake chunks", false);
-            maxRenderDistance = b.define("Max Render Distance", 64);
-            viewDistanceOverwrite = b.define("Integrated Server View Distance override", 0);
-        });
-
-        builder.Block("Unloading", b -> {
-            unloadDelaySecs = b.define("Delay for unloading of chunks which are outside your view distance (seconds)", 60);
-            deleteUnusedRegionsAfterDays = b.define("Delay for deleting regions from the disk cache (days)", -1);
-        });
-
-        ConfigSpec = builder.Save();
-        BobbyConfig.loadConfig(FMLPaths.CONFIGDIR.get().resolve("bobby.toml"));
+    public BobbyConfig(
+            boolean enabled,
+            boolean dynamicMultiWorld,
+            boolean noBlockEntities,
+            boolean taintFakeChunks,
+            int unloadDelaySecs,
+            int deleteUnusedRegionsAfterDays,
+            int maxRenderDistance,
+            int viewDistanceOverwrite
+    ) {
+        this.enabled = enabled;
+        this.dynamicMultiWorld = dynamicMultiWorld;
+        this.noBlockEntities = noBlockEntities;
+        this.taintFakeChunks = taintFakeChunks;
+        this.unloadDelaySecs = unloadDelaySecs;
+        this.deleteUnusedRegionsAfterDays = deleteUnusedRegionsAfterDays;
+        this.maxRenderDistance = maxRenderDistance;
+        this.viewDistanceOverwrite = viewDistanceOverwrite;
     }
 
-    public static void loadConfig(Path path) {
-        final CommentedFileConfig configData = CommentedFileConfig.builder(path).sync().autosave().writingMode(WritingMode.REPLACE).build();
-
-        configData.load();
-        ConfigSpec.setConfig(configData);
+    public boolean isNoBlockEntities() {
+        return noBlockEntities;
     }
 
-    public static boolean isNoBlockEntities() {
-        return noBlockEntities.get();
+    public boolean isEnabled() {
+        return enabled;
     }
 
-    public static boolean isEnabled() {return enabled.get();}
-
-    public static boolean isTaintFakeChunks() {
-        return taintFakeChunks.get();
+    public boolean isDynamicMultiWorld() {
+        return dynamicMultiWorld;
     }
 
-    public static int getUnloadDelaySecs() {
-        return unloadDelaySecs.get();
+    public boolean isTaintFakeChunks() {
+        return taintFakeChunks;
     }
 
-    public static int getDeleteUnusedRegionsAfterDays() {
-        return deleteUnusedRegionsAfterDays.get();
+    public int getUnloadDelaySecs() {
+        return unloadDelaySecs;
     }
 
-    public static int getMaxRenderDistance() {return maxRenderDistance.get();}
+    public int getDeleteUnusedRegionsAfterDays() {
+        return deleteUnusedRegionsAfterDays;
+    }
 
-    public static int getViewDistanceOverwrite() {
-        return viewDistanceOverwrite.get();
+    public int getMaxRenderDistance() {
+        return maxRenderDistance;
+    }
+
+    public int getViewDistanceOverwrite() {
+        return viewDistanceOverwrite;
     }
 }

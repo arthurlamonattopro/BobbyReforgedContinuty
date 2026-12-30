@@ -1,33 +1,36 @@
 package de.johni0702.minecraft.bobby;
 
-import de.johni0702.minecraft.bobby.ext.ChunkLightProviderExt;
-import net.minecraft.client.MinecraftClient;
-import net.minecraft.client.render.WorldRenderer;
-import net.minecraft.nbt.NbtList;
-import net.minecraft.util.math.ChunkPos;
-import net.minecraft.util.math.ChunkSectionPos;
-import net.minecraft.world.Heightmap;
-import net.minecraft.world.LightType;
-import net.minecraft.world.World;
-import net.minecraft.world.chunk.ChunkNibbleArray;
-import net.minecraft.world.chunk.ChunkSection;
-import net.minecraft.world.chunk.UpgradeData;
-import net.minecraft.world.chunk.WorldChunk;
-import net.minecraft.world.chunk.light.LightingProvider;
-import net.minecraft.world.tick.ChunkTickScheduler;
+import de.johni0702.minecraft.bobby.ext.LightEngineExt;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.LevelRenderer;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.SectionPos;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.DataLayer;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.UpgradeData;
+import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.lighting.LevelLightEngine;
+import net.minecraft.world.ticks.LevelChunkTicks;
+import org.jetbrains.annotations.Nullable;
 
 // Fake chunks are of this subclass, primarily so we have an easy way of identifying them.
-public class FakeChunk extends WorldChunk {
+public class FakeChunk extends LevelChunk {
 
     private boolean isTainted;
 
     // Keeping these around, so we can safely serialize the chunk from any thread
-    public ChunkNibbleArray[] blockLight;
-    public ChunkNibbleArray[] skyLight;
-    public NbtList serializedBlockEntities;
+    public DataLayer[] blockLight;
+    public DataLayer[] skyLight;
+    public ListTag serializedBlockEntities;
 
-    public FakeChunk(World world, ChunkPos pos, ChunkSection[] sections) {
-        super(world, pos, UpgradeData.NO_UPGRADE_DATA, new ChunkTickScheduler<>(), new ChunkTickScheduler<>(), 0L, sections, null, null);
+    public FakeChunk(Level world, ChunkPos pos, LevelChunkSection[] sections) {
+        super(world, pos, UpgradeData.EMPTY, new LevelChunkTicks<>(), new LevelChunkTicks<>(), 0L, sections, null, null);
     }
 
     public void setTainted(boolean enabled) {
@@ -36,34 +39,43 @@ public class FakeChunk extends WorldChunk {
         }
         isTainted = enabled;
 
-        MinecraftClient client = MinecraftClient.getInstance();
-        double gamma = client.options.getGamma().getValue();
-        WorldRenderer worldRenderer = client.worldRenderer;
+        Minecraft client = Minecraft.getInstance();
+        double gamma = client.options.gamma().get();
+        LevelRenderer worldRenderer = client.levelRenderer;
 
-        LightingProvider lightingProvider = getWorld().getLightingProvider();
-        ChunkLightProviderExt blockLightProvider = ChunkLightProviderExt.get(lightingProvider.get(LightType.BLOCK));
-        ChunkLightProviderExt skyLightProvider = ChunkLightProviderExt.get(lightingProvider.get(LightType.SKY));
+        LevelLightEngine lightingProvider = getLevel().getLightEngine();
+        LightEngineExt blockLightProvider = LightEngineExt.get(lightingProvider.getLayerListener(LightLayer.BLOCK));
+        LightEngineExt skyLightProvider = LightEngineExt.get(lightingProvider.getLayerListener(LightLayer.SKY));
 
         int blockDelta = enabled ? 5 : 0;
         int skyDelta = enabled ? -3 + (int) (-7 * gamma) : 0;
 
-        int x = getPos().x;
-        int z = getPos().z;
-        for (int y = getBottomSectionCoord(); y < getTopSectionCoord(); y++) {
+        int x = getPos().x();
+        int z = getPos().z();
+        for (int y = getMinSectionY(); y < getMaxSectionY(); y++) {
             updateTaintedState(blockLightProvider, x, y, z, blockDelta);
             updateTaintedState(skyLightProvider, x, y, z, skyDelta);
-            worldRenderer.scheduleBlockRender(x, y, z);
+            client.levelExtractor.setSectionDirtyWithNeighbors(x, y, z);
         }
     }
 
-    private void updateTaintedState(ChunkLightProviderExt lightProvider, int x, int y, int z, int delta) {
+    private void updateTaintedState(LightEngineExt lightProvider, int x, int y, int z, int delta) {
         if (lightProvider == null) {
             return;
         }
-        lightProvider.bobby_setTainted(ChunkSectionPos.asLong(x, y, z), delta);
+        lightProvider.bobby_setTainted(SectionPos.asLong(x, y, z), delta);
     }
 
-    public void setHeightmap(Heightmap.Type type, Heightmap heightmap) {
+    public void setHeightmap(Heightmap.Types type, Heightmap heightmap) {
         this.heightmaps.put(type, heightmap);
+    }
+
+    @Override
+    public @Nullable BlockState setBlockState(BlockPos pos, BlockState state, int flags) {
+        // This should never be called for fake chunks, but some server incorrectly send block updates for chunks
+        // they just unloaded, which can then result in a race condition between this update and the background thread
+        // which serializes the chunk.
+        // See https://github.com/Johni0702/bobby/issues/341
+        return null;
     }
 }

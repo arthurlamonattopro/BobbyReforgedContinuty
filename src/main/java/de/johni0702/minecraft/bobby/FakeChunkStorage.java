@@ -1,19 +1,22 @@
 package de.johni0702.minecraft.bobby;
 
-import com.mojang.serialization.Codec;
+import de.johni0702.minecraft.bobby.util.RegionPos;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import net.minecraft.SharedConstants;
-import net.minecraft.client.MinecraftClient;
-import net.minecraft.nbt.NbtCompound;
-import net.minecraft.text.Text;
-import net.minecraft.util.math.ChunkPos;
-import net.minecraft.util.registry.Registry;
-import net.minecraft.util.registry.RegistryKey;
-import net.minecraft.world.World;
-import net.minecraft.world.gen.chunk.ChunkGenerator;
-import net.minecraft.world.gen.chunk.FlatChunkGenerator;
-import net.minecraft.world.storage.StorageIoWorker;
-import net.minecraft.world.storage.VersionedChunkStorage;
+import net.minecraft.client.Minecraft;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.level.ChunkMap;
+import net.minecraft.util.datafix.DataFixTypes;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.chunk.storage.IOWorker;
+import net.minecraft.world.level.chunk.storage.RegionStorageInfo;
+import net.minecraft.world.level.chunk.storage.SimpleRegionStorage;
+import net.minecraft.world.level.levelgen.FlatLevelSource;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.jetbrains.annotations.Nullable;
@@ -21,7 +24,10 @@ import org.jetbrains.annotations.Nullable;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.*;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
@@ -35,28 +41,29 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
-public class FakeChunkStorage extends VersionedChunkStorage {
+public class FakeChunkStorage extends SimpleRegionStorage {
     private static final Logger LOGGER = LogManager.getLogger();
     private static final Map<Path, FakeChunkStorage> active = new HashMap<>();
 
     public static final Pattern REGION_FILE_PATTERN = Pattern.compile("^r\\.(-?[0-9]+)\\.(-?[0-9]+)\\.mca$");
 
     public static FakeChunkStorage getFor(Path directory, boolean writeable) {
-        if (!MinecraftClient.getInstance().isOnThread()) {
-            throw new IllegalStateException("Must be called from main thread.");
+        synchronized (active) {
+            return active.computeIfAbsent(directory, f -> new FakeChunkStorage(directory, writeable));
         }
-        return active.computeIfAbsent(directory, f -> new FakeChunkStorage(directory, writeable));
     }
 
     public static void closeAll() {
-        for (FakeChunkStorage storage : active.values()) {
-            try {
-                storage.close();
-            } catch (IOException e) {
-                LOGGER.error("Failed to close storage", e);
+        synchronized (active) {
+            for (FakeChunkStorage storage : active.values()) {
+                try {
+                    storage.close();
+                } catch (IOException e) {
+                    LOGGER.error("Failed to close storage", e);
+                }
             }
+            active.clear();
         }
-        active.clear();
     }
 
     private final Path directory;
@@ -66,7 +73,13 @@ public class FakeChunkStorage extends VersionedChunkStorage {
     private final LastAccessFile lastAccess;
 
     private FakeChunkStorage(Path directory, boolean writeable) {
-        super(directory, MinecraftClient.getInstance().getDataFixer(), false);
+        super(
+                new RegionStorageInfo("dummy", Level.OVERWORLD, "bobby"),
+                directory,
+                Minecraft.getInstance().getFixerUpper(),
+                false,
+                DataFixTypes.CHUNK
+        );
 
         this.directory = directory;
         this.writeable = writeable;
@@ -89,11 +102,11 @@ public class FakeChunkStorage extends VersionedChunkStorage {
         super.close();
 
         if (lastAccess != null) {
-            int deleteUnusedRegionsAfterDays = BobbyConfig.getDeleteUnusedRegionsAfterDays();
+            int deleteUnusedRegionsAfterDays = Bobby.getInstance().getConfig().getDeleteUnusedRegionsAfterDays();
             if (deleteUnusedRegionsAfterDays >= 0) {
                 for (long entry : lastAccess.pollRegionsOlderThan(deleteUnusedRegionsAfterDays)) {
-                    int x = ChunkPos.getPackedX(entry);
-                    int z = ChunkPos.getPackedZ(entry);
+                    int x = ChunkPos.getX(entry);
+                    int z = ChunkPos.getZ(entry);
                     Files.deleteIfExists(directory.resolve("r." + x + "." + z + ".mca"));
                 }
             }
@@ -102,27 +115,27 @@ public class FakeChunkStorage extends VersionedChunkStorage {
         }
     }
 
-    public void save(ChunkPos pos, NbtCompound chunk) {
+    public void save(ChunkPos pos, CompoundTag chunk) {
         if (lastAccess != null) {
             lastAccess.touchRegion(pos.getRegionX(), pos.getRegionZ());
         }
-        setNbt(pos, chunk);
+        write(pos, chunk);
     }
 
-    public CompletableFuture<Optional<NbtCompound>> loadTag(ChunkPos pos) {
-        return getNbt(pos).thenApply(maybeNbt -> maybeNbt.map(nbt -> loadTag(pos, nbt)));
+    public CompletableFuture<Optional<CompoundTag>> loadTag(ChunkPos pos) {
+        return read(pos).thenApply(maybeNbt -> maybeNbt.map(nbt -> loadTag(pos, nbt)));
     }
 
-    private NbtCompound loadTag(ChunkPos pos, NbtCompound nbt) {
+    private CompoundTag loadTag(ChunkPos pos, CompoundTag nbt) {
         if (nbt != null && lastAccess != null) {
             lastAccess.touchRegion(pos.getRegionX(), pos.getRegionZ());
         }
-        if (nbt != null && nbt.getInt("DataVersion") != SharedConstants.getGameVersion().getSaveVersion().getId()) {
+        if (nbt != null && nbt.getIntOr("DataVersion", 0) != SharedConstants.getCurrentVersion().dataVersion().version()) {
             if (sentUpgradeNotification.compareAndSet(false, true)) {
-                MinecraftClient client = MinecraftClient.getInstance();
-                client.submit(() -> {
-                    Text text = Text.translatable(writeable ? "bobby.upgrade.required" : "bobby.upgrade.fallback_world");
-                    client.submit(() -> client.inGameHud.getChatHud().addMessage(text));
+                Minecraft client = Minecraft.getInstance();
+                client.execute(() -> {
+                    Component text = Component.translatable(writeable ? "bobby.upgrade.required" : "bobby.upgrade.fallback_world");
+                    client.gui.hud.getChat().addClientSystemMessage(text);
                 });
             }
             return null;
@@ -130,27 +143,30 @@ public class FakeChunkStorage extends VersionedChunkStorage {
         return nbt;
     }
 
-    public void upgrade(RegistryKey<World> worldKey, BiConsumer<Integer, Integer> progress) throws IOException {
-        Optional<RegistryKey<Codec<? extends ChunkGenerator>>> generatorKey =
-                Optional.of(Registry.CHUNK_GENERATOR.getKey(FlatChunkGenerator.CODEC).orElseThrow());
-
-        List<ChunkPos> chunks;
+    public static List<RegionPos> getRegions(Path directory) throws IOException {
         try (Stream<Path> stream = Files.list(directory)) {
-            chunks = stream
+            return stream
                     .map(Path::getFileName)
                     .map(Path::toString)
                     .map(REGION_FILE_PATTERN::matcher)
                     .filter(Matcher::matches)
                     .map(it -> new RegionPos(Integer.parseInt(it.group(1)), Integer.parseInt(it.group(2))))
-                    .flatMap(RegionPos::getContainedChunks)
                     .collect(Collectors.toList());
         }
+    }
+
+    public void upgrade(ResourceKey<Level> worldKey, BiConsumer<Integer, Integer> progress) throws IOException {
+        Optional<Identifier> generatorKey =
+                BuiltInRegistries.CHUNK_GENERATOR.getResourceKey(FlatLevelSource.CODEC).map(ResourceKey::identifier);
+        CompoundTag contextNbt = ChunkMap.getChunkDataFixContextTag(worldKey, generatorKey);
+
+        List<ChunkPos> chunks = getRegions(directory).stream().flatMap(RegionPos::getContainedChunks).toList();
 
         AtomicInteger done = new AtomicInteger();
         AtomicInteger total = new AtomicInteger(chunks.size());
         progress.accept(done.get(), total.get());
 
-        StorageIoWorker io = (StorageIoWorker) getWorker();
+        IOWorker io = (IOWorker) chunkScanner();
 
         // We ideally split the actual work of upgrading the chunk NBT across multiple threads, leaving a few for MC
         int workThreads = Math.max(1, Runtime.getRuntime().availableProcessors() - 2);
@@ -158,12 +174,12 @@ public class FakeChunkStorage extends VersionedChunkStorage {
 
         try {
             for (ChunkPos chunkPos : chunks) {
-                workExecutor.submit(() -> {
-                    NbtCompound nbt;
+                workExecutor.execute(() -> {
+                    CompoundTag nbt;
                     try {
-                        nbt = io.readChunkData(chunkPos).join().orElse(null);
+                        nbt = io.loadAsync(chunkPos).join().orElse(null);
                     } catch (CompletionException e) {
-                        LOGGER.warn("Error reading chunk " + chunkPos.x + "/" + chunkPos.z + ":", e);
+                        LOGGER.warn("Error reading chunk " + chunkPos.x() + "/" + chunkPos.z() + ":", e);
                         nbt = null;
                     }
 
@@ -176,9 +192,9 @@ public class FakeChunkStorage extends VersionedChunkStorage {
                     // from chunks that don't have this set, so we need to set it before we upgrade the chunk.
                     nbt.putBoolean("isLightOn", true);
 
-                    nbt = updateChunkNbt(worldKey, null, nbt, generatorKey);
+                    nbt = upgradeChunkTag(nbt, -1, contextNbt, SharedConstants.getCurrentVersion().dataVersion().version());
 
-                    io.setResult(chunkPos, nbt).join();
+                    io.store(chunkPos, nbt).join();
 
                     progress.accept(done.incrementAndGet(), total.get());
                 });
@@ -195,67 +211,5 @@ public class FakeChunkStorage extends VersionedChunkStorage {
         }
 
         progress.accept(done.get(), total.get());
-    }
-
-    private static final class RegionPos
-    {
-        private final int x;
-        private final int z;
-
-        private RegionPos(int x, int z)
-        {
-            this.x = x;
-            this.z = z;
-        }
-
-        public Stream<ChunkPos> getContainedChunks()
-        {
-            int baseX = x << 5;
-            int baseZ = z << 5;
-            ChunkPos[] result = new ChunkPos[32 * 32];
-            for (int x = 0; x < 32; x++)
-            {
-                for (int z = 0; z < 32; z++)
-                {
-                    result[x * 32 + z] = new ChunkPos(baseX + x, baseZ + z);
-                }
-            }
-            return Stream.of(result);
-        }
-
-        public int x()
-        {
-            return x;
-        }
-
-        public int z()
-        {
-            return z;
-        }
-
-        @Override
-        public boolean equals(Object obj)
-        {
-            if (obj == this) return true;
-            if (obj == null || obj.getClass() != this.getClass()) return false;
-            var that = (RegionPos) obj;
-            return this.x == that.x &&
-                    this.z == that.z;
-        }
-
-        @Override
-        public int hashCode()
-        {
-            return Objects.hash(x, z);
-        }
-
-        @Override
-        public String toString()
-        {
-            return "RegionPos[" +
-                    "x=" + x + ", " +
-                    "z=" + z + ']';
-        }
-
     }
 }

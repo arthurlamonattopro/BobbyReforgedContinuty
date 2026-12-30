@@ -1,50 +1,57 @@
 package de.johni0702.minecraft.bobby;
 
+import com.google.common.hash.Hashing;
 import com.mojang.serialization.Codec;
-import de.johni0702.minecraft.bobby.ext.ChunkLightProviderExt;
+import de.johni0702.minecraft.bobby.ext.LightEngineExt;
+import de.johni0702.minecraft.bobby.ext.LevelLightEngineExt;
+import de.johni0702.minecraft.bobby.ext.WorldChunkExt;
 import net.minecraft.SharedConstants;
-import net.minecraft.block.Block;
-import net.minecraft.block.BlockState;
-import net.minecraft.block.Blocks;
-import net.minecraft.nbt.NbtCompound;
-import net.minecraft.nbt.NbtElement;
-import net.minecraft.nbt.NbtList;
-import net.minecraft.nbt.NbtLongArray;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.Registry;
+import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.SectionPos;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.LongArrayTag;
 import net.minecraft.nbt.NbtOps;
-import net.minecraft.util.math.BlockPos;
-import net.minecraft.util.math.ChunkPos;
-import net.minecraft.util.math.ChunkSectionPos;
-import net.minecraft.util.registry.Registry;
-import net.minecraft.util.registry.RegistryEntry;
-import net.minecraft.util.registry.RegistryKey;
-import net.minecraft.world.Heightmap;
-import net.minecraft.world.LightType;
-import net.minecraft.world.World;
-import net.minecraft.world.biome.Biome;
-import net.minecraft.world.biome.BiomeKeys;
-import net.minecraft.world.chunk.ChunkManager;
-import net.minecraft.world.chunk.ChunkNibbleArray;
-import net.minecraft.world.chunk.ChunkSection;
-import net.minecraft.world.chunk.PalettedContainer;
-import net.minecraft.world.chunk.ReadableContainer;
-import net.minecraft.world.chunk.WorldChunk;
-import net.minecraft.world.chunk.light.LightingProvider;
+import net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.Biomes;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.ChunkSource;
+import net.minecraft.world.level.chunk.DataLayer;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.PalettedContainer;
+import net.minecraft.world.level.chunk.PalettedContainerRO;
+import net.minecraft.world.level.chunk.Strategy;
+import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.lighting.LevelLightEngine;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.jetbrains.annotations.Nullable;
 
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.EnumSet;
+import java.util.Iterator;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.Supplier;
 
 public class ChunkSerializer {
     private static final Logger LOGGER = LogManager.getLogger();
 
-    private static final ChunkNibbleArray COMPLETELY_DARK = new ChunkNibbleArray();
-    private static final ChunkNibbleArray COMPLETELY_LIT = new ChunkNibbleArray();
+    private static final DataLayer COMPLETELY_DARK = new DataLayer();
+    private static final DataLayer COMPLETELY_LIT = new DataLayer();
     static {
         for (int x = 0; x < 16; x++) {
             for (int y = 0; y < 16; y++) {
@@ -54,61 +61,60 @@ public class ChunkSerializer {
             }
         }
     }
-    private static final Codec<PalettedContainer<BlockState>> BLOCK_CODEC = PalettedContainer.createPalettedContainerCodec(
-            Block.STATE_IDS,
+    private static final Codec<PalettedContainer<BlockState>> BLOCK_CODEC = PalettedContainer.codecRW(
             BlockState.CODEC,
-            PalettedContainer.PaletteProvider.BLOCK_STATE,
-            Blocks.AIR.getDefaultState()
+            Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY),
+            Blocks.AIR.defaultBlockState()
     );
 
-    public static NbtCompound serialize(WorldChunk chunk, LightingProvider lightingProvider) {
-        Registry<Biome> biomeRegistry = chunk.getWorld().getRegistryManager().get(Registry.BIOME_KEY);
-        Codec<ReadableContainer<RegistryEntry<Biome>>> biomeCodec = PalettedContainer.createReadableContainerCodec(
-                biomeRegistry.getIndexedEntries(),
-                biomeRegistry.createEntryCodec(),
-                PalettedContainer.PaletteProvider.BIOME,
-                biomeRegistry.entryOf(BiomeKeys.PLAINS)
+    public static CompoundTag serialize(LevelChunk chunk, LevelLightEngine lightingProvider) {
+        RegistryAccess registryManager = chunk.getLevel().registryAccess();
+        Registry<Biome> biomeRegistry = registryManager.lookupOrThrow(Registries.BIOME);
+        Codec<PalettedContainerRO<Holder<Biome>>> biomeCodec = PalettedContainer.codecRO(
+                biomeRegistry.holderByNameCodec(),
+                Strategy.createForBiomes(biomeRegistry.asHolderIdMap()),
+                biomeRegistry.get(Biomes.PLAINS.identifier()).orElseThrow()
         );
 
         ChunkPos chunkPos = chunk.getPos();
-        NbtCompound level = new NbtCompound();
-        level.putInt("DataVersion", SharedConstants.getGameVersion().getSaveVersion().getId());
-        level.putInt("xPos", chunkPos.x);
-        level.putInt("yPos", chunk.getBottomSectionCoord());
-        level.putInt("zPos", chunkPos.z);
+        CompoundTag level = new CompoundTag();
+        level.putInt("DataVersion", SharedConstants.getCurrentVersion().dataVersion().version());
+        level.putInt("xPos", chunkPos.x());
+        level.putInt("yPos", chunk.getMinSectionY());
+        level.putInt("zPos", chunkPos.z());
         level.putBoolean("isLightOn", true);
         level.putString("Status", "full");
 
-        ChunkSection[] chunkSections = chunk.getSectionArray();
-        NbtList sectionsTag = new NbtList();
+        LevelChunkSection[] chunkSections = chunk.getSections();
+        ListTag sectionsTag = new ListTag();
 
-        for (int y = lightingProvider.getBottomY(); y < lightingProvider.getTopY(); y++) {
+        for (int y = lightingProvider.getMinLightSection(); y < lightingProvider.getMaxLightSection(); y++) {
             boolean empty = true;
 
-            NbtCompound sectionTag = new NbtCompound();
+            CompoundTag sectionTag = new CompoundTag();
             sectionTag.putByte("Y", (byte) y);
 
-            int i = chunk.sectionCoordToIndex(y);
-            ChunkSection chunkSection = i >= 0 && i < chunkSections.length ? chunkSections[i] : null;
+            int i = chunk.getSectionIndexFromSectionY(y);
+            LevelChunkSection chunkSection = i >= 0 && i < chunkSections.length ? chunkSections[i] : null;
             if (chunkSection != null) {
-                sectionTag.put("block_states", BLOCK_CODEC.encodeStart(NbtOps.INSTANCE, chunkSection.getBlockStateContainer()).getOrThrow(false, LOGGER::error));
-                sectionTag.put("biomes", biomeCodec.encodeStart(NbtOps.INSTANCE, chunkSection.getBiomeContainer()).getOrThrow(false, LOGGER::error));
+                sectionTag.put("block_states", BLOCK_CODEC.encodeStart(NbtOps.INSTANCE, chunkSection.getStates()).getOrThrow());
+                sectionTag.put("biomes", biomeCodec.encodeStart(NbtOps.INSTANCE, chunkSection.getBiomes()).getOrThrow());
                 empty = false;
             }
 
-            ChunkNibbleArray blockLight = chunk instanceof FakeChunk fakeChunk
+            DataLayer blockLight = chunk instanceof FakeChunk fakeChunk
                     ? fakeChunk.blockLight[i + 1]
-                    : lightingProvider.get(LightType.BLOCK).getLightSection(ChunkSectionPos.from(chunkPos, y));
-            if (blockLight != null && !blockLight.isUninitialized()) {
-                sectionTag.putByteArray("BlockLight", blockLight.asByteArray());
+                    : lightingProvider.getLayerListener(LightLayer.BLOCK).getDataLayerData(SectionPos.of(chunkPos, y));
+            if (blockLight != null && !blockLight.isEmpty()) {
+                sectionTag.putByteArray("BlockLight", blockLight.getData());
                 empty = false;
             }
 
-            ChunkNibbleArray skyLight = chunk instanceof FakeChunk fakeChunk
+            DataLayer skyLight = chunk instanceof FakeChunk fakeChunk
                     ? fakeChunk.skyLight[i + 1]
-                    : lightingProvider.get(LightType.SKY).getLightSection(ChunkSectionPos.from(chunkPos, y));
-            if (skyLight != null && !skyLight.isUninitialized()) {
-                sectionTag.putByteArray("SkyLight", skyLight.asByteArray());
+                    : lightingProvider.getLayerListener(LightLayer.SKY).getDataLayerData(SectionPos.of(chunkPos, y));
+            if (skyLight != null && !skyLight.isEmpty()) {
+                sectionTag.putByteArray("SkyLight", skyLight.getData());
                 empty = false;
             }
 
@@ -119,13 +125,13 @@ public class ChunkSerializer {
 
         level.put("sections", sectionsTag);
 
-        NbtList blockEntitiesTag;
+        ListTag blockEntitiesTag;
         if (chunk instanceof FakeChunk fakeChunk) {
             blockEntitiesTag = fakeChunk.serializedBlockEntities;
         } else {
-            blockEntitiesTag = new NbtList();
-            for (BlockPos pos : chunk.getBlockEntityPositions()) {
-                NbtCompound blockEntityTag = chunk.getPackedBlockEntityNbt(pos);
+            blockEntitiesTag = new ListTag();
+            for (BlockPos pos : chunk.getBlockEntitiesPos()) {
+                CompoundTag blockEntityTag = chunk.getBlockEntityNbtForSaving(pos, registryManager);
                 if (blockEntityTag != null) {
                     blockEntitiesTag.add(blockEntityTag);
                 }
@@ -133,10 +139,10 @@ public class ChunkSerializer {
         }
         level.put("block_entities", blockEntitiesTag);
 
-        NbtCompound hightmapsTag = new NbtCompound();
-        for (Map.Entry<Heightmap.Type, Heightmap> entry : chunk.getHeightmaps()) {
-            if (chunk.getStatus().getHeightmapTypes().contains(entry.getKey())) {
-                hightmapsTag.put(entry.getKey().getName(), new NbtLongArray(entry.getValue().asLongArray()));
+        CompoundTag hightmapsTag = new CompoundTag();
+        for (Map.Entry<Heightmap.Types, Heightmap> entry : chunk.getHeightmaps()) {
+            if (chunk.getPersistedStatus().heightmapsAfter().contains(entry.getKey())) {
+                hightmapsTag.put(entry.getKey().getSerializationKey(), new LongArrayTag(entry.getValue().getRawData()));
             }
         }
         level.put("Heightmaps", hightmapsTag);
@@ -148,31 +154,34 @@ public class ChunkSerializer {
     //       must be unlikely to loose that thread safety in the presence of third party mods) or must be delayed
     //       by moving them into the returned supplier which is executed on the main thread.
     //       For performance reasons though: The more stuff we can do async, the better.
-    public static @Nullable Supplier<WorldChunk> deserialize(ChunkPos pos, NbtCompound level, World world) {
-        ChunkPos chunkPos = new ChunkPos(level.getInt("xPos"), level.getInt("zPos"));
+    public static Pair<LevelChunk, Supplier<LevelChunk>> deserialize(ChunkPos pos, CompoundTag level, Level world) {
+        BobbyConfig config = Bobby.getInstance().getConfig();
+
+        ChunkPos chunkPos = new ChunkPos(level.getIntOr("xPos", 0), level.getIntOr("zPos", 0));
         if (!Objects.equals(pos, chunkPos)) {
             LOGGER.error("Chunk file at {} is in the wrong location; relocating. (Expected {}, got {})", pos, pos, chunkPos);
         }
 
-        Registry<Biome> biomeRegistry = world.getRegistryManager().get(Registry.BIOME_KEY);
-        Codec<PalettedContainer<RegistryEntry<Biome>>> biomeCodec = PalettedContainer.createPalettedContainerCodec(
-                biomeRegistry.getIndexedEntries(),
-                biomeRegistry.createEntryCodec(),
-                PalettedContainer.PaletteProvider.BIOME,
-                biomeRegistry.entryOf(BiomeKeys.PLAINS)
+        Registry<Biome> biomeRegistry = world.registryAccess().lookupOrThrow(Registries.BIOME);
+        Codec<PalettedContainer<Holder<Biome>>> biomeCodec = PalettedContainer.codecRW(
+                biomeRegistry.holderByNameCodec(),
+                Strategy.createForBiomes(biomeRegistry.asHolderIdMap()),
+                biomeRegistry.get(Biomes.PLAINS.identifier()).orElseThrow()
         );
 
-        NbtList sectionsTag = level.getList("sections", NbtElement.COMPOUND_TYPE);
-        ChunkSection[] chunkSections = new ChunkSection[world.countVerticalSections()];
-        ChunkNibbleArray[] blockLight = new ChunkNibbleArray[chunkSections.length + 2];
-        ChunkNibbleArray[] skyLight = new ChunkNibbleArray[chunkSections.length + 2];
+        ListTag sectionsTag = level.getListOrEmpty("sections");
+        LevelChunkSection[] chunkSections = new LevelChunkSection[world.getSectionsCount()];
+        DataLayer[] blockLight = new DataLayer[chunkSections.length + 2];
+        DataLayer[] skyLight = new DataLayer[chunkSections.length + 2];
 
         Arrays.fill(blockLight, COMPLETELY_DARK);
 
         for (int i = 0; i < sectionsTag.size(); i++) {
-            NbtCompound sectionTag = sectionsTag.getCompound(i);
-            int y = sectionTag.getByte("Y");
-            int yIndex = world.sectionCoordToIndex(y);
+            Optional<CompoundTag> maybeSectionTag = sectionsTag.getCompound(i);
+            if (maybeSectionTag.isEmpty()) continue;
+            CompoundTag sectionTag = maybeSectionTag.get();
+            int y = sectionTag.getByteOr("Y", (byte) 0);
+            int yIndex = world.getSectionIndexFromSectionY(y);
 
             if (yIndex < -1 || yIndex > chunkSections.length) {
                 // There used to be a bug where we pass the block coordinates to the ChunkSection constructor (as was
@@ -189,50 +198,46 @@ public class ChunkSerializer {
             }
 
             if (yIndex >= 0 && yIndex < chunkSections.length) {
-                PalettedContainer<BlockState> blocks;
-                if (sectionTag.contains("block_states", NbtElement.COMPOUND_TYPE)) {
-                    blocks = BLOCK_CODEC.parse(NbtOps.INSTANCE, sectionTag.getCompound("block_states"))
-                            .promotePartial((errorMessage) -> logRecoverableError(chunkPos, y, errorMessage))
-                            .getOrThrow(false, LOGGER::error);
-                } else {
-                    blocks = new PalettedContainer<>(Block.STATE_IDS, Blocks.AIR.getDefaultState(), PalettedContainer.PaletteProvider.BLOCK_STATE);
-                }
+                PalettedContainer<BlockState> blocks = sectionTag
+                        .getCompound("block_states")
+                        .map(tag -> BLOCK_CODEC.parse(NbtOps.INSTANCE, tag)
+                                .promotePartial((errorMessage) -> logRecoverableError(chunkPos, y, errorMessage))
+                                .getOrThrow())
+                        .orElseGet(() -> new PalettedContainer<>(Blocks.AIR.defaultBlockState(), Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY)));
 
-                PalettedContainer<RegistryEntry<Biome>> biomes;
-                if (sectionTag.contains("biomes", NbtElement.COMPOUND_TYPE)) {
-                    biomes = biomeCodec.parse(NbtOps.INSTANCE, sectionTag.getCompound("biomes"))
-                            .promotePartial((errorMessage) -> logRecoverableError(chunkPos, y, errorMessage))
-                            .getOrThrow(false, LOGGER::error);
-                } else {
-                    biomes = new PalettedContainer<>(biomeRegistry.getIndexedEntries(), biomeRegistry.entryOf(BiomeKeys.PLAINS), PalettedContainer.PaletteProvider.BIOME);
-                }
+                PalettedContainer<Holder<Biome>> biomes = sectionTag
+                        .getCompound("biomes")
+                        .map(tag -> biomeCodec.parse(NbtOps.INSTANCE, tag)
+                                .promotePartial((errorMessage) -> logRecoverableError(chunkPos, y, errorMessage))
+                                .getOrThrow())
+                        .orElseGet(() -> new PalettedContainer<>(biomeRegistry.get(Biomes.PLAINS.identifier()).orElseThrow(), Strategy.createForBiomes(biomeRegistry.asHolderIdMap())));
 
-                ChunkSection chunkSection = new ChunkSection(y, blocks, biomes);
-                chunkSection.calculateCounts();
-                if (!chunkSection.isEmpty()) {
+                LevelChunkSection chunkSection = new LevelChunkSection(blocks, biomes);
+                chunkSection.recalcBlockCounts();
+                if (!chunkSection.hasOnlyAir()) {
                     chunkSections[yIndex] = chunkSection;
                 }
             }
 
-            if (sectionTag.contains("BlockLight", NbtElement.BYTE_ARRAY_TYPE)) {
-                blockLight[yIndex + 1] = new ChunkNibbleArray(sectionTag.getByteArray("BlockLight"));
-            }
+            blockLight[yIndex + 1] = sectionTag.getByteArray("BlockLight")
+                    .map(DataLayer::new)
+                    .orElse(null);
 
-            if (sectionTag.contains("SkyLight", NbtElement.BYTE_ARRAY_TYPE)) {
-                skyLight[yIndex + 1] = new ChunkNibbleArray(sectionTag.getByteArray("SkyLight"));
-            }
+            skyLight[yIndex + 1] = sectionTag.getByteArray("SkyLight")
+                    .map(DataLayer::new)
+                    .orElse(null);
         }
 
         // Not all light sections are stored. For block light we simply fall back to a completely dark section.
         // For sky light we need to compute the section based on those above it. We are going top to bottom section.
 
         // The nearest section data read from storage
-        ChunkNibbleArray fullSectionAbove = null;
+        DataLayer fullSectionAbove = null;
         // The nearest section data computed from the one above (based on its bottom-most layer).
         // May be re-used for multiple sections once computed.
-        ChunkNibbleArray inferredSection = COMPLETELY_LIT;
+        DataLayer inferredSection = COMPLETELY_LIT;
         for (int y = skyLight.length - 1; y >= 0; y--) {
-            ChunkNibbleArray section = skyLight[y];
+            DataLayer section = skyLight[y];
 
             // If we found a section, invalidate our inferred section cache and store it for later
             if (section != null) {
@@ -251,60 +256,62 @@ public class ChunkSerializer {
 
         FakeChunk chunk = new FakeChunk(world, pos, chunkSections);
 
-        NbtCompound hightmapsTag = level.getCompound("Heightmaps");
-        EnumSet<Heightmap.Type> missingHightmapTypes = EnumSet.noneOf(Heightmap.Type.class);
+        CompoundTag hightmapsTag = level.getCompoundOrEmpty("Heightmaps");
+        EnumSet<Heightmap.Types> missingHightmapTypes = EnumSet.noneOf(Heightmap.Types.class);
 
-        for (Heightmap.Type type : chunk.getStatus().getHeightmapTypes()) {
-            String key = type.getName();
-            if (hightmapsTag.contains(key, NbtElement.LONG_ARRAY_TYPE)) {
-                chunk.setHeightmap(type, hightmapsTag.getLongArray(key));
+        for (Heightmap.Types type : chunk.getPersistedStatus().heightmapsAfter()) {
+            String key = type.getSerializationKey();
+            Optional<long[]> maybeTag = hightmapsTag.getLongArray(key);
+            if (maybeTag.isPresent()) {
+                chunk.setHeightmap(type, maybeTag.get());
             } else {
                 missingHightmapTypes.add(type);
             }
         }
 
-        Heightmap.populateHeightmaps(chunk, missingHightmapTypes);
+        Heightmap.primeHeightmaps(chunk, missingHightmapTypes);
 
-        if (!BobbyConfig.isNoBlockEntities()) {
-            NbtList blockEntitiesTag = level.getList("block_entities", NbtElement.COMPOUND_TYPE);
-            for (int i = 0; i < blockEntitiesTag.size(); i++) {
-                chunk.addPendingBlockEntityNbt(blockEntitiesTag.getCompound(i));
-            }
+        if (!config.isNoBlockEntities()) {
+            level.getList("block_entities")
+                    .stream()
+                    .flatMap(ListTag::compoundStream)
+                    .forEach(chunk::setBlockEntityNbt);
         }
 
-        return loadChunk(chunk, blockLight, skyLight);
+        return Pair.of(chunk, loadChunk(chunk, blockLight, skyLight, config));
     }
 
-    private static Supplier<WorldChunk> loadChunk(
+    private static Supplier<LevelChunk> loadChunk(
             FakeChunk chunk,
-            ChunkNibbleArray[] blockLight,
-            ChunkNibbleArray[] skyLight
+            DataLayer[] blockLight,
+            DataLayer[] skyLight,
+            BobbyConfig config
     ) {
         return () -> {
             ChunkPos pos = chunk.getPos();
-            World world = chunk.getWorld();
-            ChunkSection[] chunkSections = chunk.getSectionArray();
+            Level world = chunk.getLevel();
+            LevelChunkSection[] chunkSections = chunk.getSections();
 
-            boolean hasSkyLight = world.getDimension().hasSkyLight();
-            ChunkManager chunkManager = world.getChunkManager();
-            LightingProvider lightingProvider = chunkManager.getLightingProvider();
-//            LightingProviderExt lightingProviderExt = LightingProviderExt.get(lightingProvider);
-            ChunkLightProviderExt blockLightProvider = ChunkLightProviderExt.get(lightingProvider.get(LightType.BLOCK));
-            ChunkLightProviderExt skyLightProvider = ChunkLightProviderExt.get(lightingProvider.get(LightType.SKY));
+            boolean hasSkyLight = world.dimensionType().hasSkyLight();
+            ChunkSource chunkManager = world.getChunkSource();
+            LevelLightEngine lightingProvider = chunkManager.getLightEngine();
+            LevelLightEngineExt levelLightEngineExt = LevelLightEngineExt.get(lightingProvider);
+            LightEngineExt blockLightProvider = LightEngineExt.get(lightingProvider.getLayerListener(LightLayer.BLOCK));
+            LightEngineExt skyLightProvider = LightEngineExt.get(lightingProvider.getLayerListener(LightLayer.SKY));
 
-//            lightingProviderExt.bobby_enabledColumn(pos.toLong());
+            levelLightEngineExt.bobby_enabledColumn(SectionPos.getZeroNode(pos.x(), pos.z()));
 
             for (int i = -1; i < chunkSections.length + 1; i++) {
-                int y = world.sectionIndexToCoord(i);
+                int y = world.getSectionYFromSectionIndex(i);
                 if (blockLightProvider != null) {
-                    blockLightProvider.bobby_addSectionData(ChunkSectionPos.from(pos, y).asLong(), blockLight[i + 1]);
+                    blockLightProvider.bobby_addSectionData(SectionPos.of(pos, y).asLong(), blockLight[i + 1]);
                 }
                 if (skyLightProvider != null && hasSkyLight) {
-                    skyLightProvider.bobby_addSectionData(ChunkSectionPos.from(pos, y).asLong(), skyLight[i + 1]);
+                    skyLightProvider.bobby_addSectionData(SectionPos.of(pos, y).asLong(), skyLight[i + 1]);
                 }
             }
 
-            chunk.setTainted(BobbyConfig.isTaintFakeChunks());
+            chunk.setTainted(config.isTaintFakeChunks());
 
             // MC lazily loads block entities when they are first accessed.
             // It does so in a thread-unsafe way though, so if they are first accessed from e.g. a render thread, this
@@ -312,11 +319,9 @@ public class ChunkSerializer {
             // even in vanilla, e.g. if a block entity is removed while it is accessed, but apparently no one at Mojang
             // has run into that so far). To work around this, we force all block entities to be initialized
             // immediately, before any other code gets access to the chunk.
-            for (BlockPos blockPos : chunk.getBlockEntityPositions()) {
+            for (BlockPos blockPos : chunk.getBlockEntitiesPos()) {
                 chunk.getBlockEntity(blockPos);
             }
-
-            chunk.setShouldRenderOnUpdate(true);
 
             return chunk;
         };
@@ -326,48 +331,68 @@ public class ChunkSerializer {
     // that can be called after the chunk has been unloaded to load a fake chunk in its place.
     // It also returns a fake chunk immediately that isn't loaded into the game (yet) but can safely
     // be serialized on another thread.
-    public static Pair<WorldChunk, Supplier<WorldChunk>> shallowCopy(WorldChunk original) {
-        World world = original.getWorld();
+    public static Pair<LevelChunk, Supplier<LevelChunk>> shallowCopy(LevelChunk original) {
+        BobbyConfig config = Bobby.getInstance().getConfig();
+
+        Level world = original.getLevel();
         ChunkPos chunkPos = original.getPos();
 
-        ChunkSection[] chunkSections = original.getSectionArray();
+        LevelChunkSection[] chunkSections = original.getSections();
 
-        ChunkNibbleArray[] blockLight = new ChunkNibbleArray[chunkSections.length + 2];
-        ChunkNibbleArray[] skyLight = new ChunkNibbleArray[chunkSections.length + 2];
-        LightingProvider lightingProvider = world.getChunkManager().getLightingProvider();
-        for (int y = lightingProvider.getBottomY(), i = 0; y < lightingProvider.getTopY(); y++, i++) {
-            blockLight[i] = lightingProvider.get(LightType.BLOCK).getLightSection(ChunkSectionPos.from(chunkPos, y));
-            skyLight[i] = lightingProvider.get(LightType.SKY).getLightSection(ChunkSectionPos.from(chunkPos, y));
+        DataLayer[] blockLight = new DataLayer[chunkSections.length + 2];
+        DataLayer[] skyLight = new DataLayer[chunkSections.length + 2];
+        LevelLightEngine lightingProvider = world.getChunkSource().getLightEngine();
+        ClientboundLightUpdatePacketData initialLightData = WorldChunkExt.get(original).bobby_getInitialLightData();
+        if (initialLightData != null) {
+            Iterator<byte[]> blockNibbles = initialLightData.blockUpdates().iterator();
+            Iterator<byte[]> skyNibbles = initialLightData.skyUpdates().iterator();
+            for (int y = lightingProvider.getMinLightSection(), i = 0; y < lightingProvider.getMaxLightSection(); y++, i++) {
+                boolean hasBlockData = initialLightData.blockYMask().get(i);
+                boolean isBlockZero = initialLightData.emptyBlockYMask().get(i);
+                if (hasBlockData || isBlockZero) {
+                    blockLight[i] = hasBlockData ? new DataLayer(blockNibbles.next().clone()) : new DataLayer();
+                }
+                boolean hasSkyData = initialLightData.skyYMask().get(i);
+                boolean isSkyZero = initialLightData.emptySkyYMask().get(i);
+                if (hasSkyData || isSkyZero) {
+                    skyLight[i] = hasSkyData ? new DataLayer(skyNibbles.next().clone()) : new DataLayer();
+                }
+            }
+        } else {
+            for (int y = lightingProvider.getMinLightSection(), i = 0; y < lightingProvider.getMaxLightSection(); y++, i++) {
+                blockLight[i] = lightingProvider.getLayerListener(LightLayer.BLOCK).getDataLayerData(SectionPos.of(chunkPos, y));
+                skyLight[i] = lightingProvider.getLayerListener(LightLayer.SKY).getDataLayerData(SectionPos.of(chunkPos, y));
+            }
         }
 
         FakeChunk fake = new FakeChunk(world, chunkPos, chunkSections);
         fake.blockLight = blockLight;
         fake.skyLight = skyLight;
 
-        for (Map.Entry<Heightmap.Type, Heightmap> entry : original.getHeightmaps()) {
+        for (Map.Entry<Heightmap.Types, Heightmap> entry : original.getHeightmaps()) {
             fake.setHeightmap(entry.getKey(), entry.getValue());
         }
 
-        NbtList blockEntitiesTag = new NbtList();
-        for (BlockPos pos : original.getBlockEntityPositions()) {
-            NbtCompound blockEntityTag = original.getPackedBlockEntityNbt(pos);
+        ListTag blockEntitiesTag = new ListTag();
+        for (BlockPos pos : original.getBlockEntitiesPos()) {
+            CompoundTag blockEntityTag = original.getBlockEntityNbtForSaving(pos, world.registryAccess());
             if (blockEntityTag != null) {
                 blockEntitiesTag.add(blockEntityTag);
-                if (!BobbyConfig.isNoBlockEntities()) {
-                    fake.addPendingBlockEntityNbt(blockEntityTag);
+                if (!config.isNoBlockEntities()) {
+                    fake.setBlockEntityNbt(blockEntityTag);
                 }
             }
         }
         fake.serializedBlockEntities = blockEntitiesTag;
 
-        return Pair.of(fake, loadChunk(fake, blockLight, skyLight));
+        return Pair.of(fake, loadChunk(fake, blockLight, skyLight, config));
     }
 
-    private static ChunkNibbleArray floodSkylightFromAbove(ChunkNibbleArray above) {
-        if (above.isUninitialized()) {
-            return new ChunkNibbleArray();
+    private static DataLayer floodSkylightFromAbove(DataLayer above) {
+        if (above.isEmpty()) {
+            return new DataLayer();
         } else {
-            byte[] aboveBytes = above.asByteArray();
+            byte[] aboveBytes = above.getData();
             byte[] belowBytes = new byte[2048];
 
             // Copy the bottom-most slice from above, 16 time over
@@ -375,11 +400,69 @@ public class ChunkSerializer {
                 System.arraycopy(aboveBytes, 0, belowBytes, i * 128, 128);
             }
 
-            return new ChunkNibbleArray(belowBytes);
+            return new DataLayer(belowBytes);
         }
     }
 
     private static void logRecoverableError(ChunkPos chunkPos, int y, String message) {
-        LOGGER.error("Recoverable errors when loading section [" + chunkPos.x + ", " + y + ", " + chunkPos.z + "]: " + message);
+        LOGGER.error("Recoverable errors when loading section [" + chunkPos.x() + ", " + y + ", " + chunkPos.z() + "]: " + message);
+    }
+
+    /**
+     * Computes a fingerprint for the blocks in the given chunk.
+     *
+     * Merely differentiates between opaque and non-opaque block, so should be fairly fast and stable across Minecraft
+     * versions.
+     *
+     * Never returns 0 (so it may be used to indicate an absence of a value).
+     * Returns 1 if the chunk does not contain enough entropy to reliably match against other chunks (e.g. flat world
+     * chunk without any notable structure).
+     */
+    public static long fingerprint(LevelChunk chunk) {
+        LevelChunkSection[] sectionArray = chunk.getSections();
+
+        BitSet opaqueBlocks = new BitSet(sectionArray.length * 16 * 16 * 16);
+
+        // We consider a chunk low quality (and return 1) if there are no y layers that have mixed content.
+        // I.e. each 16x16x1 layer is either completely filled or completely empty.
+        boolean lowQuality = true;
+
+        int i = 0;
+        for (LevelChunkSection chunkSection : sectionArray) {
+            if (chunkSection == null) {
+                i += 16 * 16 * 16;
+                continue;
+            }
+            PalettedContainer<BlockState> container = chunkSection.getStates();
+            for (int y = 0; y < 16; y++) {
+                int opaqueCount = 0;
+
+                for (int z = 0; z < 16; z++) {
+                    for (int x = 0; x < 16; x++) {
+                        BlockState blockState = container.get(x, y, z);
+                        if (blockState.canOcclude()) {
+                            opaqueBlocks.set(i);
+                            opaqueCount++;
+                        }
+                        i++;
+                    }
+                }
+
+                if (lowQuality && opaqueCount > 0 && opaqueCount < 16 * 16) {
+                    lowQuality = false;
+                }
+            }
+        }
+
+        if (lowQuality) {
+            return 1;
+        }
+
+        long fingerprint = Hashing.farmHashFingerprint64().hashBytes(opaqueBlocks.toByteArray()).asLong();
+        // 0 and 1 are reserved
+        if (fingerprint == 0 || fingerprint == 1) {
+            return fingerprint + 2;
+        }
+        return fingerprint;
     }
 }
